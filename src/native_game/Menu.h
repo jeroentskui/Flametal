@@ -92,6 +92,10 @@ public:
     int kind() const { return int(tab_); }
     // The Options button under the list (none when empty).
     std::function<void()> onOptions;
+    // The button to the movies seen, in the game's own words (none when empty), and the pictures its screen shows.
+    std::function<void()> onMovies;
+    std::string moviesTitle = "View Movies";
+    std::vector<std::string> moviePictures;
     // The Load button beside it (none when empty).
     std::function<void()> onLoad;
     // The Quit button under them (none when empty: a page in a browser has nowhere to quit to).

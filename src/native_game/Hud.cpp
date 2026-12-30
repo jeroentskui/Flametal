@@ -109,7 +109,7 @@ bool Hud::init(const dk2::data::DataFiles& files, CreatureModels& models, dk2::u
         std::vector<std::uint8_t> wad = readAll(files->path("Data/FrontEnd.WAD"));
         firstOfEachName(wad);
         // A folder's first entry carries the folder's name, the rest only their own.
-        static const char* kFolders[] = {"", "2d-BG\\", "Obj_Shots\\", "Buttons\\", "BG_Tiles\\", "TitleScreen\\"};
+        static const char* kFolders[] = {"", "2d-BG\\", "Obj_Shots\\", "Buttons\\", "BG_Tiles\\", "TitleScreen\\", "Mov_Shots\\"};
         for (std::size_t i = 0; i < names.size(); ++i) {
             if (names[i].rfind("map:", 0) == 0) {  // a map's own picture, as the original's map screen has it: 24-bit, its rows from the bottom
                 const std::vector<std::uint8_t> bmp = readAll(files->path("Data/editor/maps/Thumbnails/" + names[i].substr(4) + "144.bmp"));

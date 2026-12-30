@@ -11,6 +11,8 @@
 #include "GameFolder.h"
 #include "HudStyle.h"
 #include "MinimapView.h"
+#include "MoviePlayer.h"
+#include "UnlockScene.h"
 
 #include <array>
 #include <cmath>
@@ -146,8 +148,84 @@ int main(int argc, char** argv) {
         std::printf("session: 25 tiles built at once sound once; the same sound far off, another event and another category sound too\n");
     }
     native_game::Audio audio;  // never started: silent
+    {  // The movies: which follows which level, what may be watched again, and how one ends.
+        CHECK(native_game::movieAfter("Level6a") == "CutSceneLevel6" && native_game::movieAfter("level15b") == "CutSceneLevel15" &&
+              native_game::movieAfter("Level20") == "Outro");
+        for (const char* none : {"", "secret1", "MPD1", "FrontEnd3DLevel", "No Mans Land", "level", "level21", "Level1 copy"}) CHECK(native_game::movieAfter(none).empty());
+        const std::vector<native_game::MovieEntry> all = native_game::movieEntries(files, [](const std::string& l) { return l == "level1" || l == "level6b"; });
+        CHECK(all.empty() || (all.size() == 21 && all[0].seen && all[1].seen && !all[2].seen && all[6].seen && !all[20].seen && all[20].movie == "Outro"));
+        std::string why;
+        CHECK(!native_game::MoviePlayer::open(files, "NoSuchMovie", audio, why) && !why.empty());
+        const std::filesystem::path broken = std::filesystem::temp_directory_path() / "flametal_broken.tgq";
+        std::ofstream(broken, std::ios::binary) << "SCHl garbage that is no movie";
+        dk2::data::Movie movie;
+        CHECK(!movie.load(broken.string(), why));
+        std::filesystem::remove(broken);
+        if (!all.empty()) {
+            CHECK(movie.load(native_game::movieFile(files, "BullfrogIntro"), why) && movie.pictures() == 189 && movie.width() == 320 && movie.height() == 480);
+            std::vector<std::uint8_t> bgra;
+            CHECK(movie.picture(188, bgra) && bgra.size() == 320u * 480u * 4u && !movie.sound().empty());
+            const auto play = [&](DK2MInputState& in, double from, double to, native_game::MoviePlayer& p) {  // seconds it went on for, -1 to the end
+                native_game::GameSession::Frame out;
+                for (double t = from; t < to; t += 1.0 / 60) if (!p.frame(in, t, 1440, 900, out)) return t;
+                return -1.0;
+            };
+            const auto event = [](DK2MInputState& in, std::uint16_t type, std::uint16_t code, int value) {
+                in.events[in.event_write++ % DK2M_INPUT_EVENT_CAPACITY] = {type, code, value};
+            };
+            {  // to its own end; a button held since before it and a key that means nothing do not end it
+                DK2MInputState in{};
+                event(in, DK2M_INPUT_EVENT_BUTTON, 0, 1);
+                std::unique_ptr<native_game::MoviePlayer> p = native_game::MoviePlayer::open(files, "BullfrogIntro", audio, why);
+                CHECK(p && play(in, 10, 12, *p) < 0);
+                event(in, DK2M_INPUT_EVENT_KEY, 0x1E, 1);
+                const double end = play(in, 12, 30, *p);
+                CHECK(end > 17.5 && end < 17.7);
+            }
+            {  // a click too soon after it began is the last screen's; a later one ends it, once let go of
+                DK2MInputState in{};
+                std::unique_ptr<native_game::MoviePlayer> p = native_game::MoviePlayer::open(files, "BullfrogIntro", audio, why);
+                CHECK(p && play(in, 0, 0.2, *p) < 0);
+                event(in, DK2M_INPUT_EVENT_BUTTON, 0, 1);
+                CHECK(play(in, 0.2, 2, *p) < 0);
+                event(in, DK2M_INPUT_EVENT_BUTTON, 0, 1);
+                in.buttons = 1;
+                CHECK(play(in, 2, 2.5, *p) < 0);
+                in.buttons = 0;
+                CHECK(play(in, 2.5, 3, *p) > 0);
+            }
+            {  // Esc
+                DK2MInputState in{};
+                std::unique_ptr<native_game::MoviePlayer> p = native_game::MoviePlayer::open(files, "INTRO", audio, why);
+                CHECK(p && play(in, 0, 1, *p) < 0);
+                event(in, DK2M_INPUT_EVENT_KEY, 0x01, 1);
+                CHECK(play(in, 1, 2, *p) > 0);
+            }
+        }
+    }
     native_game::Sounds sounds(audio, files);
     native_game::CampaignProgress campaign(scratch + "/session_check_campaign.txt");
+    {  // What a won level gives: its own record, against what the next level newly has to build
+        const auto names = [&](const char* level) { std::string all; for (const native_game::Unlock& u : native_game::unlocksOf(files, level)) all += std::string(u.name) + ","; return all; };
+        CHECK(names("Level1") == "Library,Training Room," && names("level2") == "Treasury,Workshop,Sentry Trap,Wooden Door," && names("Level17") == "Temple,Fireburst Trap,");
+        for (const char* none : {"Level3", "Level16", "Level20", "secret1", "MPD1", "No Such Level", ""}) CHECK(names(none).empty());
+        std::string why;
+        CHECK(!native_game::UnlockScene::open(files, "Level3", sounds, nullptr, why) && !why.empty());
+        const auto play = [&](DK2MInputState& in, double from, double to, native_game::UnlockScene& u) {  // when it was over, -1: not by then
+            native_game::GameSession::Frame out;
+            for (double t = from; t < to; t += 1.0 / 60) if (!u.frame(in, t, 1440, 900, 1, out)) return t;
+            return -1.0;
+        };
+        DK2MInputState in{};
+        std::unique_ptr<native_game::UnlockScene> u = native_game::UnlockScene::open(files, "Level1", sounds, nullptr, why);
+        const double end = u ? play(in, 10, 30, *u) : 0;
+        CHECK(end > 17.9 && end < 18.1);  // the first, the last and the black after them
+        u = native_game::UnlockScene::open(files, "Level1", sounds, nullptr, why);
+        CHECK(u && play(in, 0, 1, *u) < 0);
+        in.events[in.event_write++ % DK2M_INPUT_EVENT_CAPACITY] = {DK2M_INPUT_EVENT_KEY, 0x39, 1};
+        CHECK(play(in, 1, 2, *u) > 0);
+        std::printf("session: what a won level gives\n");
+    }
     const std::string script = scratch + "/session_check_input.txt";
     if (FILE* f = std::fopen(script.c_str(), "w")) {
         std::fputs("0.2 0.50 0.40 0\n0.4 0.50 0.40 1\n0.6 0.50 0.40 0\n"                 // the opening's cinema bars tapped away

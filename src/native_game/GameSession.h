@@ -214,6 +214,12 @@ public:
     std::string conquered() const {
         return !wonBefore_ && !setup_.skirmish && host_.campaign.won(setup_.level) ? setup_.level : std::string();
     }
+    // This level as it stands won and is left: its name, for its movie (empty: not won, a skirmish, over the network).
+    std::string wonLevel() const {
+        const bool won = outcome() == Hud::Input::Outcome::Won || !conquered().empty();
+        return won && !setup_.skirmish && !setup_.net() ? setup_.level : std::string();
+    }
+    void forgetInput(const DK2MInputState& input) { mouse_.forget(input); }  // what a movie over it was sent
     // Steps the world to `now` and composes the frame. False with `error` on a failure.
     bool frame(std::uint32_t hostSession, double now, Frame& out, std::string& error);
 
@@ -411,5 +417,14 @@ private:
     void adviseNotices(double seconds);
     void directMusic();
 };
+
+// A frame of nothing but black, for what has the whole screen to itself: its own commands go into `out` after.
+inline void emptyFrame(std::uint32_t viewW, std::uint32_t viewH, GameSession::Frame& out) {
+    native_world_camera::WorldCameraState camera;
+    if (native_world_camera::initialiseWorldCamera(0.5, 0.5, -1.0, viewW, viewH, camera)) native_world_camera::composeWorldCamera(camera, out.camera);
+    out.clear.header.type = DK2M_COMMAND_CLEAR;
+    out.clear.header.size = sizeof out.clear;
+    out.clear.alpha = 1.0f;
+}
 
 }  // namespace native_game

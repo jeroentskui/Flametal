@@ -542,6 +542,7 @@ void Menu::loadArt(dk2::ui::Ui& ui) {
         } else {
             pictures.push_back("map:" + level);
         }
+    pictures.insert(pictures.end(), moviePictures.begin(), moviePictures.end());
     ui.needPictures(pictures);
     if (!overScene) ui.setBackdrop(kBackdrop);
 }
@@ -603,6 +604,7 @@ std::optional<Menu::Choice> Menu::frame(dk2::ui::Ui& ui) {
         const std::function<void()> load = [&] { loadForTwo = false; onLoad(); }, hostSaved = [&] { loadForTwo = true; onLoad(); };
         if (onLoad) foot.push_back({"Load", &load});
         if (onLoad) foot.push_back({"Host save", &hostSaved});  // a saved game for two: the same list
+        if (onMovies) foot.push_back({"Movies", &onMovies});
         if (onOptions) foot.push_back({"Options", &onOptions});
         if (onQuit) foot.push_back({"Quit", &onQuit});
         const float footer = foot.empty() ? 0 : t.row + 4 + t.gap;
@@ -659,7 +661,7 @@ std::optional<Menu::Choice> Menu::frame(dk2::ui::Ui& ui) {
         }
         col.next(0);
     }
-    const float buttons = float(2 * int(bool(onLoad)) + int(bool(onOptions)) + int(bool(onQuit))) * (t.row + 4 + 8);
+    const float buttons = float(2 * int(bool(onLoad)) + int(bool(onMovies)) + int(bool(onOptions)) + int(bool(onQuit))) * (t.row + 4 + 8);
     if (!home()) {  // the shot of the level last pointed at (the campaign's first open one before any), where there is room
         const std::vector<std::string>& levels = levels_[int(tab_)];
         if (std::find(levels.begin(), levels.end(), shown_) == levels.end()) {
@@ -696,6 +698,10 @@ std::optional<Menu::Choice> Menu::frame(dk2::ui::Ui& ui) {
             if (w::button(ui, nav, {area.x, y, left, t.row + 4}, "Load a game")) { loadForTwo = false; onLoad(); }
             y += t.row + 4 + 8;
             if (w::button(ui, nav, {area.x, y, left, t.row + 4}, "Host a saved game")) { loadForTwo = true; onLoad(); }  // the same list: the one picked is hosted for two
+            y += t.row + 4 + 8;
+        }
+        if (onMovies) {
+            if (w::button(ui, nav, {area.x, y, left, t.row + 4}, moviesTitle)) onMovies();
             y += t.row + 4 + 8;
         }
         if (onOptions) {

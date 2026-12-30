@@ -18,6 +18,9 @@ namespace native_game {
 // as Data/editor/maps has them.
 std::vector<std::string> nextCampaignLevels(const std::string& level);
 
+// "Level11a" -> 11; 0 for anything but a campaign level's name.
+int campaignNumber(const std::string& level);
+
 // The player's campaign so far: the levels won. A level is open when it is
 // the first, when any level of the step before it was won (both or all three
 // branches open together), or when it was won itself.

@@ -18,13 +18,15 @@
 // The host (everything is on unless switched off):
 //   [--no-bloom] [--model-lighting auto|off|light|full] [--no-model-lighting] [--no-vsync] [--no-rt-shadows] [--no-wall-shadows] [--rt-strength F] [--rt-lights N] [--rt-budget-ms F]
 //   [--no-hd] [--resource-pack DIR] [--samples N] [--render-scale F] [--hud] [--settings FILE | --no-settings]
+//   [--movie NAME]... [--unlocks LEVEL]... [--no-movies]   (a movie of Data/Movies, or what a level gives, before
+//   anything else; none of them at the start and after a level)
 //   [--fingers]   (the interface in its finger sizes, as on a tablet)
 //   [--pictures] [--camera-track FILE]   (no interface and no pointer; the camera on a track: tools/showcase)
 //   [--stand-in NAME X Y Z FACING MOVE SECOND [--stand-in-circle RADIUS SECONDS] [--stand-in-hold]]
 //   (a creature's model stood for a picture, not in the world; going round its place; held still)
 //   [--capture PATH --capture-after N]   (the Nth frame as a PNG, then exit)
 //   [--capture-frames K --capture-step S] (K pictures S frames apart from the Nth: PATH_00.png ...)
-//   [--menu-tab campaign|secret|pet|skirmish|custom] [--menu-setup MAP] [--menu-screen options|load]
+//   [--menu-tab campaign|secret|pet|skirmish|custom] [--menu-setup MAP] [--menu-screen options|load|movies]
 //   (where the menu opens: a capture of any of its screens)
 #include "GameConfig.h"
 #include "GameFolder.h"
@@ -35,6 +37,8 @@
 #include "NetGame.h"
 #include "Settings.h"
 #include "Stats.h"
+#include "UnlockScene.h"
+#include "ui/MoviesScreen.h"
 #include "ui/OptionsScreen.h"
 
 #include "dk2_data/Kwd.h"
@@ -46,6 +50,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <atomic>
 #include <fstream>
@@ -75,6 +80,10 @@ struct PlayerArguments {
     std::string loadPath, savePath;           // --load, --save-after
     std::uint32_t saveAfter = 0;
     std::string netJoin;
+    // What has the screen to itself for a while: a movie by its file's name, or what a won level gives.
+    struct Show { bool unlocks = false; std::string name; };
+    std::vector<Show> shows;                  // --movie, --unlocks: played first
+    bool noMovies = false;                    // --no-movies
     HostOptions host;                         // resourcePack: the shell's default, before parse()
     std::uint32_t viewW = 1280, viewH = 960;  // the view the game composes for, in points
     std::uint32_t captureAfter = 60;
@@ -191,6 +200,9 @@ struct PlayerArguments {
 #endif
                 }
             }
+            else if (a == "--movie" && more(1)) shows.push_back({false, argv[++i]});
+            else if (a == "--unlocks" && more(1)) shows.push_back({true, argv[++i]});
+            else if (a == "--no-movies") noMovies = true;
             else if (a == "--menu-2d") menu2d = true;
             else if (a == "--menu-tab" && more(1)) menuTab = argv[++i];
             else if (a == "--menu-setup" && more(1)) menuSetup = argv[++i];
@@ -294,6 +306,17 @@ public:
             a.remove = [](const std::string& path) { std::error_code ec; return std::filesystem::remove(path, ec); };
             self->screens_.push(native_game::ui::loadScreen(std::move(a)));
         };
+        std::vector<native_game::MovieEntry> movies = native_game::movieEntries(m->files_, [self](const std::string& level) { return self->allLevels_ || self->campaign_.won(level); });
+        if (!movies.empty()) {  // the game's folder has them
+            native_game::ui::MovieWords words;
+            word(93, words.title);  // Text.str: View Movies, Unavailable
+            word(322, words.unavailable);
+            m->menu_->moviesTitle = words.title;
+            m->menu_->moviePictures = native_game::ui::moviePictures(movies);
+            m->menu_->onMovies = [self, movies, words] {
+                self->screens_.push(native_game::ui::moviesScreen(movies, words, [self](const std::string& movie) { self->movie_ = movie; }));
+            };
+        }
 #ifndef __EMSCRIPTEN__  // a page has nowhere to quit to
         m->menu_->onQuit = [self] { self->quit_ = true; };
 #endif
@@ -333,13 +356,15 @@ public:
     bool show(const std::string& screen) {
         if (screen == "options" && menu_->onOptions) menu_->onOptions();
         else if (screen == "load" && menu_->onLoad) menu_->onLoad();
+        else if (screen == "movies" && menu_->onMovies) menu_->onMovies();
         else if (screen == "join") menu_->showJoin();
         else if (screen == "net") { menu_->netStatus = "Waiting for the other player on port 7777. 1 joined."; menu_->netAction = "Start with 2 players"; }
         else return false;
         return true;
     }
     bool busy() const { return screens_.open(); }  // Options (or Load) open over it
-
+    std::string takeMovie() { return std::exchange(movie_, std::string()); }  // one picked to watch again
+    void forgetInput(const DK2MInputState& input) { mouse_.forget(input); }  // what a movie over it was sent
 
     void resize(std::uint32_t viewW, std::uint32_t viewH) {
         viewW_ = viewW;
@@ -424,6 +449,7 @@ private:
     std::optional<native_game::Menu> menu_;
     dk2::ui::ScreenStack screens_;  // Options over the menu
     std::optional<native_game::Menu::Choice> picked_;  // over the hall: the level picked this frame
+    std::string movie_;             // one picked in the Movies screen
     std::string loadPath_;          // a save picked in the Load screen
     bool quit_ = false;
     dk2::ui::Theme theme_;
@@ -578,6 +604,13 @@ public:
         }
 #endif
         session_.reset();  // the last level ends before the next loads
+        if (!std::exchange(greeted_, true)) {  // this run's first start: the logo and the intro, where the menu is what opens
+            films_.assign(args_.shows.begin(), args_.shows.end());
+            const bool plain = args_.setup.level.empty() && args_.loadPath.empty() && args_.netJoin.empty() && args_.capturePath.empty() && args_.inputScript.empty() &&
+                               args_.menuTab.empty() && args_.menuSetup.empty() && args_.menuScreen.empty();
+            if (films_.empty() && plain && !args_.noMovies && settings_.on("interface.intro_movies")) films_ = {{false, "BullfrogIntro"}, {false, "INTRO"}};
+        }
+        if (!films_.empty()) return startAfter_ = true;  // frame() plays them, then starts what was asked for
         if (!args_.loadPath.empty()) {  // --load: the first thing played
             if (!takeSave(std::exchange(args_.loadPath, std::string()), error)) return false;
         }
@@ -646,7 +679,7 @@ public:
                 if ((!args_.menuTab.empty() && !menu_->menu().showKind(args_.menuTab)) ||
                     (!args_.menuSetup.empty() && !menu_->menu().showSetup(args_.menuSetup)) ||
                     (!args_.menuScreen.empty() && !menu_->show(args_.menuScreen))) {
-                    error = "no such menu tab, map or screen (--menu-tab campaign|secret|pet|skirmish|custom, --menu-setup MAP, --menu-screen options|load)";
+                    error = "no such menu tab, map or screen (--menu-tab campaign|secret|pet|skirmish|custom, --menu-setup MAP, --menu-screen options|load|movies)";
                     return false;
                 }
             }
@@ -701,6 +734,10 @@ public:
     // the level menu as a mouse (a press held at least one frame).
     void touch(std::uint32_t id, dk2::ui::Phase phase, float x, float y) {
         const std::lock_guard<std::recursive_mutex> hold(held_);
+        if (film_ || unlocks_) {
+            if (phase == dk2::ui::Phase::Began) film_ ? film_->skip() : unlocks_->skip();
+            return;
+        }
         if (session_) { session_->touch(id, phase, x, y); return; }
         finger_ = {x, y};
         if (phase == dk2::ui::Phase::Began) { fingerDown_ = true; fingerShown_ = false; }
@@ -734,11 +771,17 @@ public:
         if (fixedMs > 0.0) audio_.renderTo(now);  // DK2_AUDIO_FILE: the sound of the frames so far, in the pictures' time
         const double t0 = threadCpuMs();
         GameSession::Frame out;
-        if (menu_ && menuStale_ && !menu_->busy()) {  // the mods changed: the menu again, once Options closes
+        bool filmed = false;
+        if (film_ || unlocks_ || !films_.empty()) {
+            filmed = film(input, now, out);
+            if (!filmed) return !std::exchange(startAfter_, false) || start(error);
+        }
+        if (menu_ && !filmed && menuStale_ && !menu_->busy()) {  // the mods changed: the menu again, once Options closes
             menuStale_ = false;
             if (!start(error)) return false;
         }
-        if (menu_) {
+        if (filmed) {  // a movie has the whole screen
+        } else if (menu_) {
             if (menu_->quit()) return false;  // the run is over, as a level's Quit
             std::optional<native_game::Menu::Choice> choice;
             if (session_) {  // the hall: its camera to the view of what the menu shows, the menu drawn in the session's frame
@@ -751,6 +794,7 @@ public:
             } else {
                 choice = menu_->frame(input, now, out);
             }
+            if (const std::string movie = menu_->takeMovie(); !movie.empty()) films_.push_back({false, movie});  // over the menu, from the next frame on
             if (choice && !choice->save.empty() && menu_->menu().loadForTwo) {  // a saved game hosted for two: the menu waits as for a new one
                 menu_->menu().loadForTwo = false;
                 std::string why;
@@ -871,6 +915,12 @@ public:
                 args_.setup.level = flow == GameSession::Flow::Menu ? std::string() : session_->nextLevel();
                 if (flow == GameSession::Flow::NextLevel) briefed_ = false;
                 pendingLoad_ = session_->takeLoad();
+                // Won and left for the map or the next land, not to be played again: what it gives and its movie
+                // first, as the original.
+                if (const std::string won = session_->wonLevel(); !args_.noMovies && !pendingLoad_ && args_.setup.level != won) {
+                    if (!native_game::unlocksOf(files_, won).empty()) films_.push_back({true, won});
+                    if (const std::string movie = native_game::movieAfter(won); !movie.empty()) films_.push_back({false, movie});
+                }
                 sounds_.clearSpeech();  // the last level's voice ends with it
                 return start(error);
             }
@@ -947,6 +997,33 @@ private:
     }
 
     bool on(const std::string& name) const { return std::find(on_.begin(), on_.end(), name) != on_.end(); }
+
+    // The movies waiting, one after another: a frame of the one on. False once there is none left; one that cannot
+    // be played is passed over.
+    bool film(const DK2MInputState& input, double now, native_game::GameSession::Frame& out) {
+        for (;;) {
+            if (!film_ && !unlocks_) {
+                if (films_.empty()) {  // the menu under them goes on from where it was left, and never sees what they were sent
+                    if (filmsFrom_ >= 0) clock_ += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(now - filmsFrom_));
+                    filmsFrom_ = -1;
+                    if (menu_) menu_->forgetInput(input);
+                    if (session_) session_->forgetInput(input);
+                    return false;
+                }
+                std::string why;
+                if (filmsFrom_ < 0) filmsFrom_ = now;
+                sounds_.hush();
+                const PlayerArguments::Show show = films_.front();
+                films_.pop_front();
+                if (show.unlocks) unlocks_ = native_game::UnlockScene::open(files_, show.name, sounds_, &settings_, why);
+                else film_ = native_game::MoviePlayer::open(files_, show.name, audio_, why);
+                if (!film_ && !unlocks_) { std::fprintf(stderr, "NATIVE_MOVIE %s\n", why.c_str()); continue; }
+            }
+            if (film_ ? film_->frame(input, now, args_.viewW, args_.viewH, out) : unlocks_->frame(input, now, args_.viewW, args_.viewH, density_, out)) return true;
+            film_.reset();
+            unlocks_.reset();
+        }
+    }
 
     // A new game takes the gameplay and content mods that are on now (its
     // save keeps them by name; the configs by path).
@@ -1080,6 +1157,11 @@ private:
     native_render_layer::Options layer_;
     float density_ = 1;                                 // frame pixels a point (pixels())
     bool menuShown_ = false;                            // --menu-tab and its like were applied
+    std::deque<PlayerArguments::Show> films_;           // the movies, and what a level gives, to play next
+    std::unique_ptr<native_game::MoviePlayer> film_;    // the one on
+    double filmsFrom_ = -1;                             // when the first of them began
+    std::unique_ptr<native_game::UnlockScene> unlocks_;  // ... or what a level gives
+    bool greeted_ = false, startAfter_ = false;         // the start's movies were asked for; start() goes on once the movies are over
     std::unique_ptr<LevelMenu> menu_;                   // shown while no level is played
     std::optional<native_game::NetHosting> netHosting_;  // a game for two hosted from the menu: waiting for the other player
     std::string netWaiting_;                            // ... what its screen says

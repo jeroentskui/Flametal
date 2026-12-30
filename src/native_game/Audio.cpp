@@ -403,6 +403,10 @@ void Sounds::update() {
     }
     if (musicOn_) runGraph(music_, musicIntensity_, musicGain_ * musicDuck_ * speechDuck_);
     runGraph(ambience_, musicIntensity_ > 0 ? 20 : 0, settings_.effects * speechDuck_);
+    updateSpeech();
+}
+
+void Sounds::updateSpeech() {
     if (audio_.playing(kSpeechChannel)) return;
     if (spokenNow_ != 0) spokenDone_ = std::exchange(spokenNow_, 0u);
     if (speechQueue_.empty()) return;
@@ -447,6 +451,12 @@ void Sounds::clearSpeech() {
     spokenNow_ = 0;
     spokenDone_ = lines_;
     audio_.stop(kSpeechChannel);
+}
+
+void Sounds::hush() {
+    clearSpeech();
+    audio_.stop(kMusicChannel);
+    audio_.stop(kAmbienceChannel);
 }
 
 const dk2::data::SfxMap* Sounds::category(const std::string& name) {
@@ -512,7 +522,7 @@ std::uint32_t Sounds::advisor(std::uint32_t index) {
     if (!audio_.running()) return 0;
     if (Pcm pcm = pick("speech_mentor", std::uint16_t(index + 1))) {
         speechQueue_.emplace_back(std::move(pcm), ++lines_);
-        update();
+        updateSpeech();
         return lines_;
     }
     return 0;

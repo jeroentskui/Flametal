@@ -78,7 +78,9 @@ public:
     std::uint32_t spokenNow() const { return spokenNow_; }
     std::uint32_t spokenDone() const { return spokenDone_; }
     void update();  // each frame: the next queued speech once the last ends
+    void updateSpeech();  // ... that alone, where no music plays (the unlocks)
     void clearSpeech();  // a new level
+    void hush();         // speech, music and ambience off (a movie); the music goes on from its next segment with update()
     // A sample `name` of the Sfx bank `group/bank` (Global/Imp, ...).
     void sample(const std::string& group, const std::string& bank, const std::string& name, float gain = 1.0f);
     // The simulation's sound cues (World::sounds) as one frame drained them: each its record's

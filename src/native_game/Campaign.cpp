@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -23,6 +24,15 @@ const std::vector<std::vector<std::string>>& steps() {
 }
 
 }  // namespace
+
+int campaignNumber(const std::string& level) {
+    const std::string l = lower(level);
+    if (l.rfind("level", 0) != 0) return 0;
+    std::size_t i = 5;
+    while (i < l.size() && std::isdigit(static_cast<unsigned char>(l[i]))) ++i;
+    const bool branch = i + 1 == l.size() && l[i] >= 'a' && l[i] <= 'c';
+    return i > 5 && i <= 7 && (i == l.size() || branch) ? std::atoi(l.c_str() + 5) : 0;
+}
 
 bool CampaignProgress::inCampaign(const std::string& level) const {
     for (const auto& step : steps())

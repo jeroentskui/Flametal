@@ -26,6 +26,8 @@ public:
     explicit CampaignProgress(std::string path) : path_(std::move(path)) { load(); }
     bool open(const std::string& level) const;
     bool won(const std::string& level) const;
+    // A land to go on to: open, and nothing of its step won yet (a branch not taken stays open, but is not ahead).
+    bool ahead(const std::string& level) const;
     void win(const std::string& level);  // remembered at once
     bool inCampaign(const std::string& level) const;
     // A secret level found (Locate Hidden Land on the campaign level that hides it).

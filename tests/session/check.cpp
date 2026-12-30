@@ -5,16 +5,20 @@
 //   session_check <game dir> <render config>
 #include "dk2_render/Relief.h"
 #include "../native_frontend/NativeRenderConfig.h"
+#include "CameraPath.h"
 #include "GameSession.h"
 #include "GameConfig.h"
 #include "GameFolder.h"
 #include "HudStyle.h"
+#include "MinimapView.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
@@ -622,6 +626,213 @@ int main(int argc, char** argv) {
         CHECK(back.mods == setup.mods);
         fs::remove_all(roots);
         std::printf("session: mods found, kept on, kept in a save\n");
+    }
+    {  // the camera's outline on the minimap is cut to the map
+        const dk2::ui::Rect r{10, 10, 100, 50};
+        dk2::ui::Vec2 a{0, 20}, b{200, 20};
+        CHECK(native_game::clipLine(a, b, r) && a.x == 10 && b.x == 110 && a.y == 20 && b.y == 20);
+        a = {20, 20}; b = {50, 40};
+        CHECK(native_game::clipLine(a, b, r) && a.x == 20 && a.y == 20 && b.x == 50 && b.y == 40);  // inside: as it was
+        a = {0, 0}; b = {0, 100};
+        CHECK(!native_game::clipLine(a, b, r));
+        a = {-100, 30}; b = {60, -130};  // passes the corner by
+        CHECK(!native_game::clipLine(a, b, r));
+        std::printf("session: the minimap's view outline is cut to the map\n");
+    }
+    // A session with its pointer in canvas points, y from the bottom edge (the dock stands there).
+    struct Driven {
+        std::unique_ptr<native_game::GameSession> s;
+        DK2MInputState input{};
+        int frame = 0;
+        native_game::GameSession::Flow step(float x, float y, std::uint32_t buttons, std::string& error) {
+            input.flags = DK2M_INPUT_ACTIVE | DK2M_INPUT_CURSOR_VALID;
+            input.cursor_x = x;
+            input.cursor_y = y;
+            input.buttons = buttons;
+            input.sequence += 2;
+            const double now = frame++ / 60.0;
+            const native_game::GameSession::Flow flow = s->input(input, 1, now).flow;
+            native_game::GameSession::Frame out;
+            if (flow == native_game::GameSession::Flow::Running && !s->frame(1, now, out, error)) std::fprintf(stderr, "frame: %s\n", error.c_str());
+            return flow;
+        }
+        native_game::GameSession::Flow click(float x, float y, std::string& error) {
+            native_game::GameSession::Flow flow = native_game::GameSession::Flow::Running;
+            for (const std::uint32_t b : {0u, 0u, 1u, 1u, 1u, 0u, 0u})
+                if (flow == native_game::GameSession::Flow::Running) flow = step(x, y, b, error);
+            return flow;
+        }
+    };
+    {  // Interface size: the same button is under the pointer where it is drawn, at every size and after a change
+        native_game::Settings sized;
+        CHECK(sized.get("interface.size") > 0.799f && sized.get("interface.size") < 0.801f);
+        CHECK(native_game::interfaceScale(960, nullptr) == 1.5f && std::fabs(native_game::interfaceScale(960, &sized) - 1.2f) < 1e-5f);
+        native_game::SessionHost sizedHost{files, sounds, campaign, layer, 1280, 960, 3, false, {}, &sized, {}, {}, {}};
+        Driven d;
+        d.s = native_game::GameSession::start(sizedHost, setup, std::nullopt, error);
+        CHECK(d.s != nullptr);
+        for (int i = 0; i < 30; ++i) d.step(0.5f, 0.4f, 0, error);
+        d.click(0.5f, 0.4f, error);  // the opening's bars away
+        // The panel's first room, from the script above: 218 points in, 102 up at a scale of 1.5.
+        const auto room = [&](float scale, float& x, float& y) { x = 218.1f * scale / 1280; y = 1 - 102.0f * scale / 960; };
+        for (const float size : {0.6f, 0.8f, 1.0f, 1.2f}) {
+            sized.set("interface.size", size);
+            d.step(0.5f, 0.4f, 0, error);
+            float x = 0, y = 0;
+            room(1.5f * size, x, y);
+            d.click(x, y, error);
+            if (d.s->tool().kind != native_game::Tool::Room) std::fprintf(stderr, "size %.2f: no room picked at %.3f %.3f\n", double(size), double(x), double(y));
+            CHECK(d.s->tool().kind == native_game::Tool::Room);
+            for (const std::uint32_t b : {0u, 2u, 2u, 0u, 0u}) d.step(0.5f, 0.4f, b, error);  // put away
+            CHECK(!(d.s->tool().kind == native_game::Tool::Room));
+        }
+        // Not under a held button: a slider stays under the pointer that drags it.
+        float x = 0, y = 0;
+        room(1.5f * 1.2f, x, y);
+        d.step(x, y, 0, error);
+        d.step(x, y, 1, error);
+        sized.set("interface.size", 0.6f);
+        d.step(x, y, 1, error);
+        d.step(x, y, 0, error);
+        CHECK(d.s->tool().kind == native_game::Tool::Room);
+        std::printf("session: the interface's size moves its buttons and where they are pressed together\n");
+    }
+    {  // Won: Continue goes to the hall's map where there is a menu, a branch or not; Play on stays; without a menu straight on
+        using Flow = native_game::GameSession::Flow;
+        const auto result = [&](const char* level, bool menu, bool skirmish, float side, std::string& next, bool& playing) {
+            native_game::CampaignProgress own(scratch + "/session_check_map.txt");
+            native_game::SessionHost h{files, sounds, own, layer, 1280, 960, 3, menu, {}, nullptr, {}, {}, {}};
+            native_game::SessionSetup won;
+            won.level = level;
+            won.skirmish = skirmish;
+            Driven d;
+            d.s = native_game::GameSession::start(h, won, std::nullopt, error);
+            if (!d.s) return Flow::Quit;
+            for (int i = 0; i < 10; ++i) d.step(0.5f, 0.05f, 0, error);
+            d.s->world().script.outcome = dk2::game::ScriptState::Outcome::Won;
+            d.step(0.5f, 0.05f, 0, error);
+            Flow flow = Flow::Running;
+            for (float y = 0.5f; y < 0.95f && flow == Flow::Running && !playing; y += 0.02f) {
+                flow = d.click(0.5f + side * 105 * 1.5f / 1280, y, error);
+                playing = (d.s->world().script.playingOn >> 3 & 1u) != 0;
+            }
+            next = d.s->nextLevel();
+            if (!skirmish && !own.won(level)) return Flow::Quit;
+            return flow;
+        };
+        std::filesystem::remove(scratch + "/session_check_map.txt");
+        std::string next;
+        bool playing = false;
+        CHECK(result("Level1", true, false, -1, next, playing) == Flow::Menu && next.empty() && !playing);
+        CHECK(result("level5", true, false, -1, next, playing) == Flow::Menu && next.empty() && !playing);  // 6a or 6b: picked on the map
+        native_game::CampaignProgress after(scratch + "/session_check_map.txt");
+        CHECK(after.won("level5") && after.open("Level6a") && after.open("Level6b") && !after.open("level7"));
+        CHECK(result("Level1", false, false, -1, next, playing) == Flow::NextLevel && next == "level2" && !playing);
+        CHECK(result("Level1", true, false, 1, next, playing) == Flow::Running && playing);
+        std::filesystem::remove(scratch + "/session_check_map.txt");
+        std::printf("session: a won campaign level goes back to the map, its branches open there; Play on stays\n");
+    }
+    {  // the hall's map after a win: lands to go on to, the land pointed at, the one just won
+        const std::string path = scratch + "/session_check_hall.txt";
+        std::filesystem::remove(path);
+        native_game::CampaignProgress own(path);
+        for (const char* l : {"level1", "level2", "level3", "level4", "level5"}) own.win(l);
+        CHECK(own.ahead("Level6a") && own.ahead("Level6b") && !own.ahead("level5") && !own.ahead("level7"));
+        own.win("Level6a");  // the way not taken stays open, but the arrows go on
+        CHECK(own.open("Level6b") && !own.ahead("Level6b") && own.ahead("level7") && !own.ahead("secret1"));
+        native_game::SessionSetup hall;
+        hall.level = "FrontEnd3DLevel";
+        hall.frontEnd = true;
+        hall.fog = false;
+        native_game::SessionHost h{files, sounds, own, layer, 1280, 960, 3, false, {}, nullptr, {}, {}, {}};
+        h.conquered = "Level6a";
+        std::string over;  // the land under each level's own place
+        h.frontEndUi = {};
+        Driven d;
+        d.s = native_game::GameSession::start(h, hall, std::nullopt, error);
+        CHECK(d.s != nullptr);
+        d.step(0.5f, 0.5f, 0, error);
+        for (float y = 0; y < 640; y += 40) for (float x = 0; x < 853; x += 40) CHECK(d.s->frontEndLand({x, y}).empty());  // not from the hall's entry
+        d.s->frontEndPoint("level7");  // raised once there; a land it does not know is nothing
+        d.s->frontEndGo(native_game::GameSession::HallView::Table, 0);
+        CHECK(d.s->frontEndFlying());
+        for (int i = 0; i < 60 * 20 && d.s->frontEndFlying(); ++i) d.step(0.5f, 0.5f, 0, error);
+        CHECK(!d.s->frontEndFlying());
+        for (int i = 0; i < 180; ++i) d.step(0.5f, 0.5f, 0, error);  // its change of look played through
+        int found = 0, all = 0;
+        for (int n = 1; n <= 20; ++n)
+            for (const std::string way : {"", "a", "b", "c"}) {
+                const std::string level = "level" + std::to_string(n) + way;
+                dk2::ui::Vec2 at{};
+                if (!d.s->frontEndSpot(level, at)) continue;
+                ++all;
+                const std::string land = d.s->frontEndLand(at);
+                if (land == level) ++found;
+                else over += " " + level + ">" + (land.empty() ? "-" : land);
+            }
+        std::printf("session: %d of %d lands under their own places;%s\n", found, all, over.c_str());
+        CHECK(all == 24 && found >= 18);  // (a hill's top may stand before the land behind it)
+        // The briefing's view: from the table and back to it, not by the entry.
+        using View = native_game::GameSession::HallView;
+        dk2::ui::Vec2 table{}, again{};
+        CHECK(d.s->frontEndSpot("level3", table));
+        for (const View v : {View::Briefing, View::Table}) {
+            d.s->frontEndGo(v, d.frame / 60.0);
+            int frames = 0;
+            for (; frames < 60 * 20 && d.s->frontEndFlying(); ++frames) d.step(0.5f, 0.5f, 0, error);
+            CHECK(frames > 0 && frames < 90);  // one flight of a second (two by the entry)
+        }
+        CHECK(d.s->frontEndSpot("level3", again) && std::abs(again.x - table.x) < 4 && std::abs(again.y - table.y) < 4);
+        // Its words and the Mentor's line: every campaign level has both, from the player's own files.
+        const std::vector<std::string> words = native_game::Hud::briefing(files, "level3");
+        CHECK(words.size() >= 3 && !words[0].empty() && !words[1].empty() && !words[2].empty());
+        CHECK(native_game::Hud::briefing(files, "secret1").size() >= 3 && native_game::Hud::briefing(files, "Small").empty());
+        // Secret lands: nothing there until found.
+        std::string seen;
+        const auto secrets = [&] {
+            int n = 0;
+            for (float y = 0; y < 640; y += 6) for (float x = 0; x < 853; x += 6) n += d.s->frontEndLand({x, y}).rfind("secret", 0) == 0;
+            return n;
+        };
+        CHECK(secrets() == 0);
+        own.unlockSecretFrom("level5");
+        CHECK(own.open("secret1") && secrets() > 0);
+        CHECK(d.s->frontEndLand({-50, -50}).empty());
+        // Won the first time only.
+        native_game::SessionHost play{files, sounds, own, layer, 1280, 960, 3, true, {}, nullptr, {}, {}, {}};
+        for (const char* level : {"Level1", "level7"}) {
+            native_game::SessionSetup setup7;
+            setup7.level = level;
+            Driven w7;
+            w7.s = native_game::GameSession::start(play, setup7, std::nullopt, error);
+            CHECK(w7.s != nullptr && w7.s->conquered().empty());
+            for (int i = 0; i < 5; ++i) w7.step(0.5f, 0.05f, 0, error);
+            w7.s->world().script.outcome = dk2::game::ScriptState::Outcome::Won;
+            w7.step(0.5f, 0.05f, 0, error);
+            CHECK(w7.s->conquered() == (std::string(level) == "level7" ? "level7" : ""));
+        }
+        std::filesystem::remove(path);
+        std::printf("session: the hall's map shows the land won, the ones ahead and the secret ones found\n");
+    }
+    {   // the creatures a level introduces, by its own table, each with a written line
+        const auto lines = [&](const char* name) { dk2::data::LevelData l; std::string e; l.load(files, name, e); return l.introductions; };
+        using Lines = std::vector<std::pair<std::uint8_t, std::uint16_t>>;
+        CHECK((lines("Level1") == Lines{{7, 54}}) && (lines("Level2") == Lines{{5, 45}}));
+        CHECK((lines("Level3") == Lines{{12, 28}, {10, 27}}) && lines("Level10").empty());
+        // The paths that turn about a point look at it all the way (as read the wrong way about: ten tiles past it).
+        std::ifstream paths(files.path("Data/Paths.WAD"), std::ios::binary);
+        const std::vector<std::uint8_t> wad{std::istreambuf_iterator<char>(paths), {}};
+        for (const std::uint32_t id : {230u, 231u, 232u}) {
+            const std::vector<float> path = native_game::camera_path::load(wad, id);
+            CHECK(native_game::camera_path::frames(path) > 0);
+            for (std::size_t f = 0; f < native_game::camera_path::frames(path); f += 10) {
+                native_game::camera_path::Pose p;
+                CHECK(native_game::camera_path::pose(path, double(f), 20, 20, p) && p.forward[2] > 0.05);
+                const double t = (-1.0 - p.eye[2]) / p.forward[2];
+                CHECK(std::hypot(p.eye[0] + p.forward[0] * t - 20, p.eye[1] + p.forward[1] * t - 20) < 1.5);
+            }
+        }
+        std::printf("session: a level's introductions and the turning camera\n");
     }
     std::printf("session check: ok\n");
     return 0;

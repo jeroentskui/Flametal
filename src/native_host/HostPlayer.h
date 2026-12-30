@@ -255,9 +255,9 @@ public:
     // nullptr with `error` when the game's interface data cannot be loaded.
     // `options`: the Options screens (with the Mods tab), opened by the menu's button.
     static std::unique_ptr<LevelMenu> open(const dk2::data::DataFiles& files, native_game::CampaignProgress& campaign, bool allLevels,
-                                           std::uint32_t viewW, std::uint32_t viewH,
+                                           std::uint32_t viewW, std::uint32_t viewH, const native_game::Settings* settings,
                                            std::function<std::unique_ptr<dk2::ui::Screen>()> options, bool overScene, std::string& error) {
-        std::unique_ptr<LevelMenu> m(new LevelMenu(files, campaign, allLevels, viewW, viewH));
+        std::unique_ptr<LevelMenu> m(new LevelMenu(files, campaign, allLevels, viewW, viewH, settings));
         // Over the 3D hall the session draws it (drawOver), into its own interface: no fonts or frame of the menu's.
         if (overScene) {
         } else if (!m->models_.init(dk2::data::readAll(files.path("Data/Meshes.WAD")), dk2::data::readAll(files.path("DK2TextureCache/EngineTextures.dir")),
@@ -282,6 +282,10 @@ public:
                          [self](const std::string& level) { return self->allLevels_ || self->campaign_.open(level); },
                          [self](const std::string& level) { return self->campaign_.won(level); });
         m->menu_->overScene = overScene;
+        const auto word = [&](std::uint32_t id, std::string& to) { if (m->text_.size() > id && !m->text_[id].empty()) to = m->text_[id]; };
+        word(1476, m->menu_->briefingTitle);  // Text.str: Mission Briefing, Main Objective, Sub Objective
+        word(1408, m->menu_->mainObjective);
+        word(1409, m->menu_->subObjective);
         if (options) m->menu_->onOptions = [self, options] { self->screens_.push(options()); };
         m->menu_->onLoad = [self] {
             native_game::ui::GameActions a;
@@ -293,6 +297,12 @@ public:
 #ifndef __EMSCRIPTEN__  // a page has nowhere to quit to
         m->menu_->onQuit = [self] { self->quit_ = true; };
 #endif
+        m->menu_->word = [self](std::uint32_t id, const char* plain) { return self->text_.size() > id && !self->text_[id].empty() ? self->text_[id] : std::string(plain); };
+        m->menu_->mapSize = [self](const std::string& level) {
+            dk2::data::LevelData data;
+            std::string ignored;
+            return data.load(self->files_, level, ignored) ? std::pair<int, int>{data.width, data.height} : std::pair<int, int>{0, 0};
+        };
         m->menu_->keepers = [self](const std::string& level) {  // the map's keepers (players 3 on), by name
             std::vector<std::string> names;
             dk2::data::LevelData data;
@@ -330,10 +340,11 @@ public:
     }
     bool busy() const { return screens_.open(); }  // Options (or Load) open over it
 
+
     void resize(std::uint32_t viewW, std::uint32_t viewH) {
         viewW_ = viewW;
         viewH_ = viewH;
-        uiScale_ = native_game::interfaceScale(viewH);
+        uiScale_ = native_game::interfaceScale(viewH, settings_);
     }
 
     // One frame of the menu from this input: the player's choice once made,
@@ -353,6 +364,7 @@ public:
         // The game's hand over the menu, as over a level (the shells hide the system's pointer).
         if ((input.flags & DK2M_INPUT_CURSOR_VALID) != 0u) hud_.pointer(ui_, now);
         ui_.end();
+        if (mouse_.buttons == 0) uiScale_ = native_game::interfaceScale(viewH_, settings_);  // a new Interface size, once its slider is let go
         if (!loadPath_.empty()) {  // a saved game picked
             choice.emplace();
             choice->save = std::exchange(loadPath_, std::string());
@@ -378,9 +390,9 @@ public:
 
 private:
     LevelMenu(const dk2::data::DataFiles& files, native_game::CampaignProgress& campaign, bool allLevels, std::uint32_t viewW,
-              std::uint32_t viewH)
-        : files_(files), campaign_(campaign), allLevels_(allLevels), viewW_(viewW), viewH_(viewH),
-          uiScale_(native_game::interfaceScale(viewH)) {}
+              std::uint32_t viewH, const native_game::Settings* settings)
+        : files_(files), campaign_(campaign), allLevels_(allLevels), viewW_(viewW), viewH_(viewH), settings_(settings),
+          uiScale_(native_game::interfaceScale(viewH, settings)) {}
 
     // The level info's title text (id at +0x63B9, Text.str) where it reads as a campaign title;
     // levels 14-20, the secret levels and the pet dungeons hold other ids there, and go by their
@@ -403,6 +415,7 @@ private:
     native_game::CampaignProgress& campaign_;
     bool allLevels_;
     std::uint32_t viewW_, viewH_;
+    const native_game::Settings* settings_;  // Interface size
     float uiScale_;
     native_game::CreatureModels models_;  // the texture stream for fonts and icons
     dk2::ui::Ui ui_;
@@ -577,7 +590,7 @@ public:
             std::error_code ec;
             const bool hall = !args_.menu2d && settings_.get("interface.front_end_3d") != 0 &&
                               std::filesystem::is_regular_file(files_.path("Data/editor/maps/FrontEnd3DLevel.kwd"), ec);
-            menu_ = LevelMenu::open(files_, campaign_, args_.allLevels, args_.viewW, args_.viewH, [this] { return options(); }, hall, error);
+            menu_ = LevelMenu::open(files_, campaign_, args_.allLevels, args_.viewW, args_.viewH, &settings_, [this] { return options(); }, hall, error);
             if (std::ifstream last(args_.settingsPath + ".last-join"); menu_ && !args_.settingsPath.empty() && last) std::getline(last, menu_->menu().joinAddress);  // the game last joined
             if (menu_ && hall) {
                 native_game::SessionSetup setup;
@@ -588,16 +601,33 @@ public:
                                               [this](const std::string& key) { settingChanged(key); }, mods_, {}};
                 host.frontEndUi = [this](dk2::ui::Ui& ui, double) { if (menu_) menu_->drawOver(ui); };
                 host.fingers = args_.fingers;
+                host.briefed = false;
+                host.conquered = std::exchange(conquered_, std::string());
                 std::string why;
                 session_ = native_game::GameSession::start(host, setup, std::nullopt, why);
                 if (!session_) {  // the plain menu instead
                     std::fprintf(stderr, "NATIVE_MENU no 3D hall (%s): the plain menu\n", why.c_str());
-                    menu_ = LevelMenu::open(files_, campaign_, args_.allLevels, args_.viewW, args_.viewH, [this] { return options(); }, false, error);
+                    menu_ = LevelMenu::open(files_, campaign_, args_.allLevels, args_.viewW, args_.viewH, &settings_, [this] { return options(); }, false, error);
                     if (std::ifstream last(args_.settingsPath + ".last-join"); menu_ && !args_.settingsPath.empty() && last) std::getline(last, menu_->menu().joinAddress);  // the game last joined
                 } else {
                     session_->setTextDensity(density_);
+                    if (std::exchange(toMap_, false)) menu_->menu().toMap();
+                    menu_->menu().briefing = [this](const std::string& level) { return native_game::Hud::briefing(files_, level); };
+                    menu_->menu().narrate = [this](const std::string& level, bool on) {  // the Mentor's line for a level about to be played
+                        sounds_.clearSpeech();
+                        dk2::data::LevelData data;
+                        std::string ignored;
+                        if (!on || !data.load(files_, level, ignored) || data.info.size() < 0x640B) return;
+                        // The level's own lines, from one: before it, won, lost (level 3: 1206, 1207, 1208; the secrets and pet
+                        // dungeons have none). advisor() counts from nothing, as Speech.str does.
+                        if (const std::uint16_t said = dk2::data::le16(data.info.data() + 0x6409); said != 0) sounds_.advisor(std::uint32_t(said) - 1);
+                    };
+                    menu_->menu().flying = [this] { return session_ != nullptr && session_->frontEndFlying(); };
                     menu_->menu().mapSpot = [this](const std::string& level, dk2::ui::Vec2& at) {
                         return session_ != nullptr && !session_->frontEndFlying() && session_->frontEndSpot(level, at);
+                    };
+                    menu_->menu().mapLand = [this](dk2::ui::Vec2 at) {
+                        return session_ != nullptr && !session_->frontEndFlying() ? session_->frontEndLand(at) : std::string();
                     };
                 }
             }
@@ -627,6 +657,7 @@ public:
         native_game::SessionHost host{files_,       sounds_,          campaign_,  layer_,           args_.viewW,
                                       args_.viewH,  args_.shadowLevel, args_.menu, args_.inputScript, &settings_,
                                       [this](const std::string& key) { settingChanged(key); }, mods_, {}};
+        host.briefed = briefed_;
         host.fingers = args_.fingers;
         host.pictures = args_.pictures;
         host.cameraTrack = args_.cameraTrack;
@@ -712,8 +743,9 @@ public:
             std::optional<native_game::Menu::Choice> choice;
             if (session_) {  // the hall: its camera to the view of what the menu shows, the menu drawn in the session's frame
                 using V = native_game::GameSession::HallView;
-                static constexpr V kViews[] = {V::Table, V::FirstLeft, V::SecondRight, V::SecondLeft, V::FirstRight};  // My Pet Dungeon: the pet's bay ("2nd right")
-                session_->frontEndGo(menu_->busy() ? V::Entry : kViews[std::clamp(menu_->menu().kind(), 0, 4)], now);
+                static constexpr V kViews[] = {V::Table, V::FirstLeft, V::SecondLeft, V::FirstRight, V::SecondRight};  // My Pet Dungeon: the barred bay
+                session_->frontEndGo(menu_->busy() || menu_->menu().home() ? V::Entry : menu_->menu().briefingOpen() && menu_->menu().kind() == 0 ? V::Briefing : kViews[std::clamp(menu_->menu().kind(), 0, 4)], now);
+                session_->frontEndPoint(menu_->menu().pointed());
                 session_->input(input, kHostSession, now);
                 choice = menu_->take();
             } else {
@@ -781,6 +813,7 @@ public:
                     else { menu_->menu().netStatus = "Not hosted: " + why + "."; netHosting_.reset(); }
                 } else {
                     newGameMods();
+                    briefed_ = choice->briefed;
                     std::fprintf(stderr, "NATIVE_MENU %s%s\n", choice->level.c_str(), choice->skirmish ? " (skirmish)" : "");
                     menu_.reset();
                     return start(error);
@@ -830,8 +863,13 @@ public:
             const GameSession::Flow flow = session_->input(input, kHostSession, now).flow;
             if (flow != GameSession::Flow::Running) {  // the level is over: what comes next
                 if (flow == GameSession::Flow::Quit || (flow == GameSession::Flow::Menu && !args_.menu)) return false;
+                if (flow == GameSession::Flow::Menu) {
+                    conquered_ = session_->conquered();
+                    toMap_ = !session_->setup().skirmish && campaign_.inCampaign(session_->setup().level);
+                }
                 args_.setup = session_->setup();  // a loaded game's own
                 args_.setup.level = flow == GameSession::Flow::Menu ? std::string() : session_->nextLevel();
+                if (flow == GameSession::Flow::NextLevel) briefed_ = false;
                 pendingLoad_ = session_->takeLoad();
                 sounds_.clearSpeech();  // the last level's voice ends with it
                 return start(error);
@@ -898,6 +936,9 @@ private:
     using Clock = std::chrono::steady_clock;
     static constexpr std::uint32_t kHostSession = 1;  // one core for the whole run
     Clock::time_point frameEnd_{};  // DK2_FRAME_TIMES
+    std::string conquered_;         // the level just won, for the hall to show
+    bool briefed_ = false;          // the level being played had its briefing in the hall
+    bool toMap_ = false;            // the hall after a campaign level opens at the campaign's map
 
     static double threadCpuMs() {  // this thread's CPU time: waiting for the display does not count
         timespec t{};

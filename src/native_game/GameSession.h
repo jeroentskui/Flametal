@@ -146,11 +146,17 @@ struct SessionHost {
     struct StandIn { std::string creature; float x = 0, y = 0, z = 0, facing = 0; std::string move = "idle"; double phase = 0;
                      float circle = 0; double period = 0; bool hold = false; };  // (WorldStream::StandIn)
     std::vector<StandIn> standIns = {};
+    bool briefed = false;                // the menu showed the level's briefing: not again on the level's own panel
+    // The hall (SessionSetup::frontEnd) after a level first won: that level. Its land turns to the conquered
+    // look once the camera is at the table, and only then do the arrows show where to go on.
+    std::string conquered = {};
 };
 
 // The interface's scale for a view this many points high: its points are view
-// points over this (1 at 720 lines, in halves).
-inline float interfaceScale(std::uint32_t viewH) { return std::max(1.0f, std::round(float(viewH) / 720.0f * 2.0f) / 2.0f); }
+// points over this (1 at 720 lines, in halves), times the player's Interface size (no settings: 1).
+inline float interfaceScale(std::uint32_t viewH, const Settings* settings) {
+    return std::max(1.0f, std::round(float(viewH) / 720.0f * 2.0f) / 2.0f) * (settings != nullptr ? settings->get("interface.size") : 1.0f);
+}
 
 class GameSession {
 public:
@@ -194,12 +200,20 @@ public:
     void setTextDensity(float density) { ui_.setTextDensity(density); }
     // The front end's camera goes to one of the hall's views by the original's flights (through the
     // entry when it stands at another), then rests there; frontEndFlying() while it is on its way.
-    enum class HallView : std::uint8_t { Entry, Table, FirstRight, SecondRight, FirstLeft, SecondLeft, PetTable };
+    enum class HallView : std::uint8_t { Entry, Table, FirstRight, SecondRight, FirstLeft, SecondLeft, PetTable, Briefing };
     void frontEndGo(HallView view, double now);
     bool frontEndFlying() const { return !feQueue_.empty(); }
     // Where a campaign level's piece of the hall's map is on the screen (interface points), over its
     // highest point; false when the map has none for it or it is behind the camera.
     bool frontEndSpot(const std::string& level, dk2::ui::Vec2& at) const;
+    // The level whose land is under a point of the screen (lower case; a secret one once found), empty: none.
+    std::string frontEndLand(dk2::ui::Vec2 at) const;
+    // The land pointed at on the hall's map (lower case, empty: none): it rises off the table.
+    void frontEndPoint(const std::string& level) { fePointed_ = level; }
+    // The level won for the first time in this session, empty: none (SessionHost::conquered of the hall after it).
+    std::string conquered() const {
+        return !wonBefore_ && !setup_.skirmish && host_.campaign.won(setup_.level) ? setup_.level : std::string();
+    }
     // Steps the world to `now` and composes the frame. False with `error` on a failure.
     bool frame(std::uint32_t hostSession, double now, Frame& out, std::string& error);
 
@@ -220,6 +234,8 @@ private:
     bool init(std::optional<SaveGame> load, std::string& error);
     void selectTool(Tool next);
     Hud::Input::Outcome outcome() const;
+    // Won, the campaign goes on from the hall's map, where the next land is picked (with no menu to go to: straight on).
+    bool continuesOnMap() const { return host_.menu && !setup_.skirmish && !setup_.net() && host_.campaign.inCampaign(setup_.level); }
 
     SessionHost host_;
     SessionSetup setup_;
@@ -248,10 +264,17 @@ private:
     double feStart_ = 0, feOriginX_ = 0, feOriginY_ = 0;
     std::uint32_t feStill_ = 0;           // a view forced by number (captures), 0: none
     DK2MCameraSetCommand feCamera_{};     // the hall's camera as last drawn
-    void hallPiece(const std::string& mesh, float x, float y, float yaw, const char* suffix);
+    void hallPiece(const std::string& mesh, float x, float y, float yaw, const char* suffix, float lift = 0, std::uint32_t tint = 0xFFFFFFFFu);
+    std::string fePointed_;               // the land under the pointer (frontEndPoint)
+    std::map<std::string, float> feLift_;  // how far each land has risen, 0..1
+    double feLiftAt_ = 0;
     float feMapX_ = 0, feMapY_ = 0;       // the map's tile centre in the hall
     bool feSpotsFound_ = false;
     void hallSpots();
+    void hallLand(const std::string& level, const std::string& mesh, float cx, float cy);
+    bool hallPoint(const std::array<float, 3>& p, dk2::ui::Vec2& at, float& depth) const;  // a point of the hall on the screen
+    std::map<std::string, std::vector<std::array<float, 3>>> feLands_;  // each piece's triangles, three points each
+    double feConquerAt_ = -1;             // when the camera came to the table with a land to turn (SessionHost::conquered)
     std::map<std::string, std::array<float, 3>> feSpots_;  // a level's (lower case) place on the map: its piece's middle, at its top
     bool pathFlown_ = false;      // the last frame's camera was a path's
     bool cinemaSkipped_ = false;  // the player tapped the bars away; until the script next sets them
@@ -260,7 +283,11 @@ private:
     // Camera paths (Paths.WAD EnginePath<id>.KCS): 14 floats a frame - position, direction, left, up,
     // lens, near - and the one playing over the keeper's camera (FOLLOW_CAMERA_PATH, 0x44A370).
     std::map<std::uint32_t, std::vector<float>> cameraPaths_;
-    struct PathPlay { bool on = false; std::uint32_t id = 0; double start = 0, originX = 0, originY = 0, firstFrame = 0; } pathPlay_;
+    std::vector<std::uint16_t> met_;  // the creature types this keeper has had (LevelData::introductions: each is introduced once)
+    bool metFirst_ = true;
+    struct PathPlay {
+        dk2::game::EntityId introduced = 0;  // the creature a scene of paths 50-66 is about
+        bool on = false; std::uint32_t id = 0; double start = 0, originX = 0, originY = 0, firstFrame = 0; } pathPlay_;
     // A ROTATE_AROUND_ACTION_POINT turn: the yaw from, to, over [start, end].
     struct Turn { bool on = false; double from = 0, to = 0, start = 0, end = 0; } turn_;
     std::vector<std::int32_t> flashTiles_;
@@ -361,6 +388,8 @@ private:
     ui::GameActions menuActions();
     bool showDungeons_ = false;
     void drawDungeons();
+    bool wonBefore_ = false;  // the level was won already when it was entered
+    bool outcomeSaid_ = false;  // the Mentor has said how the level ended
     bool petWon_ = false;  // a pet dungeon's score reached (it plays on)
     bool playOnAsked_ = false;  // "Play on" pressed; the world keeps it (ScriptState::playingOn) from the next tick
     bool possessPending_ = false;
